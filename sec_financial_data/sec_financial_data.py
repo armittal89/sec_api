@@ -453,6 +453,82 @@ def _ten_q_value(facts, ytd_by_start, end_date, per_share, share_count):
     return ytd_value - ytd_by_start[start][prior_end][1]
 
 
+def _ytd_as_filed_by(ytd_history, filed_at):
+    """start -> {end: (filed, value)}, the latest figure filed by `filed_at`."""
+    view = {}
+    for start, by_end in ytd_history.items():
+        for end, reported in by_end.items():
+            known = [r for r in reported if r[0] <= filed_at]
+            if known:
+                view.setdefault(start, {})[end] = max(known, key=lambda r: r[0])
+    return view
+
+
+# A 10-Q row's prior-year quarter as recast in that same filing.
+PRIOR_YEAR_COMPARATIVE_KEY = "priorYearComparative"
+_COMPARATIVE_MIN_DAYS, _COMPARATIVE_MAX_DAYS = 350, 380
+_COMPARATIVE_FLOW_STATEMENTS = ("income_statement", "cash_flow")
+# Marks a comparative report in Step 8; value = its parent row's index.
+_COMPARATIVE_OF = "_comparativeOf"
+# Row metadata and per-share/share-count figures (split-sensitive, not summed).
+_COMPARATIVE_EXCLUDED_FIELDS = frozenset(
+    {
+        "symbol",
+        "reportedCurrency",
+        "cik",
+        "filingDate",
+        "acceptedDate",
+        "fiscalYear",
+        "period",
+        "fiscalDateEnding",
+        "_formType_original",
+        "eps",
+        "epsDiluted",
+        "weightedAverageShsOut",
+        "weightedAverageShsOutDil",
+    }
+)
+
+
+def _prior_year_comparative_report(
+    report, statement_type, same_filing_data_by_report, key_items
+):
+    """The 10-Q's own prior-year quarter as a report, or None.
+
+    A filer that recasts prior periods (reclassification, discontinued
+    operations) restates them only in later filings; the as-first-reported
+    prior-year row is then on a different basis than this quarter.
+    """
+    if (
+        statement_type not in _COMPARATIVE_FLOW_STATEMENTS
+        or report.get("formGroup") != "10-Q"
+        or str(report.get("formType", "")).upper().startswith("6-K")
+    ):
+        return None
+    end = _parse_iso_date(report.get("endDate"))
+    if end is None:
+        return None
+    candidates = []
+    for key, data in same_filing_data_by_report.items():
+        prior_end = _parse_iso_date(key[1])
+        if key[0] != "10-Q" or key[2] != report.get("filedAt") or prior_end is None:
+            continue
+        gap = (end - prior_end).days
+        if _COMPARATIVE_MIN_DAYS <= gap <= _COMPARATIVE_MAX_DAYS:
+            candidates.append((abs(gap - 364), key[1], data))
+    if not candidates:
+        return None
+    _, prior_end, data = min(candidates, key=lambda c: c[0])
+    if _count_nonzero_key_items(data, key_items) < 2:
+        return None
+    return {**report, "endDate": prior_end, "startDate": None, "data": data}
+
+
+def _comparative_fields(item):
+    """Summable figures of a formatted comparative row, plus its date."""
+    return {k: v for k, v in item.items() if k not in _COMPARATIVE_EXCLUDED_FIELDS}
+
+
 def _sum_fiscal_year_quarters(quarters, start_date, end_date):
     """Sum of four back-to-back quarterly facts spanning exactly start..end, else None."""
     by_end = {end: (start, value) for start, end, value in quarters}
@@ -1718,6 +1794,8 @@ def _get_financial_statement_data(
     # that filing} for tags with no annual fact, and -> starts of its annual facts.
     quarter_facts_by_report = {}
     annual_starts_by_report = {}
+    # 10-Q report instance key -> {tag: discrete value on its filing's basis}.
+    same_filing_data_by_report = {}
 
     for tag in required_tags:
         concept_data = taxonomy_facts.get(tag, {})
@@ -1730,6 +1808,8 @@ def _get_financial_statement_data(
             # 10-Q report key -> [(start, span, value)]; start -> {end: (filed, value)}.
             ten_q_facts_by_key = {}
             ten_q_ytd_by_start = {}
+            # start -> {end: [(filed, value)]}: every filing's YTD figure.
+            ten_q_ytd_history = {}
             for fact in facts_list:
                 fiscal_year = fact.get("fy")
                 fiscal_period = fact.get("fp")
@@ -1824,6 +1904,9 @@ def _get_financial_statement_data(
                     by_end = ten_q_ytd_by_start.setdefault(start_date, {})
                     if end_date not in by_end or filed_at < by_end[end_date][0]:
                         by_end[end_date] = (filed_at, value)
+                    ten_q_ytd_history.setdefault(start_date, {}).setdefault(
+                        end_date, []
+                    ).append((filed_at, value))
                 if form_group == "10-K" and span_days >= _MIN_ANNUAL_SPAN_DAYS:
                     annual_values_by_end[end_date] = value
                     annual_starts_by_report.setdefault(report_instance_key, set()).add(
@@ -1877,6 +1960,19 @@ def _get_financial_statement_data(
                     )
                     if quarter_value is not _NO_QUARTER_VALUE:
                         data_dict[tag] = quarter_value
+                    # A prior-year comparative differenced against the same
+                    # basis (COIN recast 2025 cash flows in its 2026 10-Qs).
+                    same_filing_value = _ten_q_value(
+                        ten_q_facts,
+                        _ytd_as_filed_by(ten_q_ytd_history, report_instance_key[2]),
+                        report_instance_key[1],
+                        tag in eps_tags,
+                        tag in share_count_tags,
+                    )
+                    if same_filing_value is not _NO_QUARTER_VALUE:
+                        same_filing_data_by_report.setdefault(report_instance_key, {})[
+                            tag
+                        ] = same_filing_value
                     continue
                 if tag in eps_tags:
                     # EPS: pick the highest value
@@ -2442,9 +2538,17 @@ def _get_financial_statement_data(
     # Step 7: Apply the limit to the deduplicated, patched reports
     deduplicated_reports = deduped_reports[:limit]
 
-    # Step 8: Format results
+    # Step 8: Format results. Each 10-Q's same-filing prior-year quarter is
+    # formatted after the real rows and attached to its parent row below.
+    comparative_reports = []
+    for index, report in enumerate(deduplicated_reports):
+        comparative = _prior_year_comparative_report(
+            report, statement_type, same_filing_data_by_report, key_items_to_check
+        )
+        if comparative is not None:
+            comparative_reports.append({**comparative, _COMPARATIVE_OF: index})
     formatted_results = []
-    for period_details in deduplicated_reports:
+    for period_details in deduplicated_reports + comparative_reports:
         data = period_details.get("data", {})
 
         # Helper function that leverages _get_financial_value for tag lookup
@@ -2703,6 +2807,7 @@ def _get_financial_statement_data(
         epsDiluted = _get_eps_value(data, "epsDiluted")
         if (
             statement_type == "income_statement"
+            and _COMPARATIVE_OF not in period_details
             and not using_ifrs
             and (eps == 0 or epsDiluted == 0)
             and netIncome != 0
@@ -3666,7 +3771,14 @@ def _get_financial_statement_data(
             item = {**base_item, "error": "Unknown statement type for formatting"}
         formatted_results.append(item)
 
-    return formatted_results
+    rows = formatted_results[: len(deduplicated_reports)]
+    for report, item in zip(
+        comparative_reports, formatted_results[len(deduplicated_reports) :]
+    ):
+        rows[report[_COMPARATIVE_OF]][PRIOR_YEAR_COMPARATIVE_KEY] = _comparative_fields(
+            item
+        )
+    return rows
 
 
 # Main class to be exposed as the public interface of the package
