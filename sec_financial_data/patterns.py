@@ -9,6 +9,10 @@ the SEC financial data modules to eliminate code duplication.
 import re
 from typing import List, Dict
 
+# Per-request timeout for SEC HTTP calls; without one a stalled connection
+# hangs the fetch indefinitely.
+SEC_REQUEST_TIMEOUT_SECONDS = 60
+
 # Number words dictionary for parsing word-based ratios
 NUMBER_WORDS = {
     "one": 1,

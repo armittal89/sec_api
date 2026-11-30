@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional, Any
 from functools import lru_cache
 
+from .patterns import SEC_REQUEST_TIMEOUT_SECONDS
+
 logger = logging.getLogger(__name__)
 
 
@@ -372,7 +374,11 @@ class StockSplitDetector:
         # Step 2: Get recent filings from SEC submissions endpoint
         submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
         try:
-            resp = requests.get(submissions_url, headers=self.headers)
+            resp = requests.get(
+                submissions_url,
+                headers=self.headers,
+                timeout=SEC_REQUEST_TIMEOUT_SECONDS,
+            )
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -469,7 +475,11 @@ class StockSplitDetector:
         # Step 2: Get recent filings from SEC submissions endpoint
         submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
         try:
-            resp = requests.get(submissions_url, headers=self.headers)
+            resp = requests.get(
+                submissions_url,
+                headers=self.headers,
+                timeout=SEC_REQUEST_TIMEOUT_SECONDS,
+            )
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:

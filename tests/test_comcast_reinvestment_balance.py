@@ -8,18 +8,35 @@ M = 1_000_000
 def _row(values, statement, form="10-Q"):
     duration = statement == "cash_flow"
     facts = {
-        "facts": {"us-gaap": {
-            tag: {"units": {"USD": [{
-                "val": val, "end": "2026-09-30", "form": form,
-                "filed": "2026-10-22", "fy": 2026, "fp": "Q3",
-                **({"start": "2026-07-01"} if duration else {}),
-            }]}}
-            for tag, val in values.items()
-        }}
+        "facts": {
+            "us-gaap": {
+                tag: {
+                    "units": {
+                        "USD": [
+                            {
+                                "val": val,
+                                "end": "2026-09-30",
+                                "form": form,
+                                "filed": "2026-10-22",
+                                "fy": 2026,
+                                "fp": "Q3",
+                                **({"start": "2026-07-01"} if duration else {}),
+                            }
+                        ]
+                    }
+                }
+                for tag, val in values.items()
+            }
+        }
     }
     [row] = _get_financial_statement_data(
-        "0001166691", statement, 5, form, {},
-        lambda _: "0001166691", lambda _: facts,
+        "0001166691",
+        statement,
+        5,
+        form,
+        {},
+        lambda _: "0001166691",
+        lambda _: facts,
     )
     return row
 
@@ -46,7 +63,10 @@ def test_franchise_and_other_intangibles_are_included():
 
 
 def test_other_intangibles_do_not_double_count_broader_indefinite_total():
-    row = _row(dict(BALANCE, IndefiniteLivedIntangibleAssetsExcludingGoodwill=62000 * M), "balance_sheet")
+    row = _row(
+        dict(BALANCE, IndefiniteLivedIntangibleAssetsExcludingGoodwill=62000 * M),
+        "balance_sheet",
+    )
     assert row["goodwillAndIntangibleAssets"] == 131677 * M
 
 
@@ -63,12 +83,21 @@ def test_liability_component_fallback_keeps_deferred_taxes_and_other_liabilities
 
 
 def test_assets_and_equity_total_is_not_a_liabilities_alias():
-    row = _row(dict(BALANCE, LiabilitiesAndStockholdersEquity=257769 * M), "balance_sheet")
+    row = _row(
+        dict(BALANCE, LiabilitiesAndStockholdersEquity=257769 * M), "balance_sheet"
+    )
     assert row["totalLiabilities"] == 165101 * M
 
 
 def test_explicit_intangible_and_liability_totals_take_priority():
-    row = _row(dict(BALANCE, IntangibleAssetsNetExcludingGoodwill=80000 * M, Liabilities=165000 * M), "balance_sheet")
+    row = _row(
+        dict(
+            BALANCE,
+            IntangibleAssetsNetExcludingGoodwill=80000 * M,
+            Liabilities=165000 * M,
+        ),
+        "balance_sheet",
+    )
     assert row["goodwillAndIntangibleAssets"] == (53239 + 80000) * M
     assert row["totalLiabilities"] == 165000 * M
 
@@ -98,7 +127,10 @@ def test_broader_productive_assets_total_is_not_deducted_twice():
 
 
 def test_negative_capex_is_normalized_before_fcf_subtraction():
-    row = _row(dict(CASH_FLOW, PaymentsToAcquirePropertyPlantAndEquipment=-3058 * M), "cash_flow")
+    row = _row(
+        dict(CASH_FLOW, PaymentsToAcquirePropertyPlantAndEquipment=-3058 * M),
+        "cash_flow",
+    )
     assert row["freeCashFlow"] == 4212 * M
 
 
@@ -111,8 +143,11 @@ def test_separate_software_additions_are_reinvestment_alongside_ppe():
 
 
 def test_software_only_capex_is_not_counted_twice():
-    row = _row({
-        "NetCashProvidedByUsedInOperatingActivities": 1000 * M,
-        "CapitalizedComputerSoftwareAdditions": 200 * M,
-    }, "cash_flow")
+    row = _row(
+        {
+            "NetCashProvidedByUsedInOperatingActivities": 1000 * M,
+            "CapitalizedComputerSoftwareAdditions": 200 * M,
+        },
+        "cash_flow",
+    )
     assert row["freeCashFlow"] == 800 * M

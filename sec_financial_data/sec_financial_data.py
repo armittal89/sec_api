@@ -2,6 +2,7 @@ import requests
 import time
 from collections import Counter, defaultdict
 import copy
+import json
 import re
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,6 +10,7 @@ import logging
 from typing import Optional, Dict, Any, List
 import xml.etree.ElementTree as ET
 
+from .patterns import SEC_REQUEST_TIMEOUT_SECONDS
 from .share_class_eps import fetch_class_eps_facts, preferred_class_member
 
 # Base URLs for SEC EDGAR APIs
@@ -831,7 +833,9 @@ def _fetch_sec_bytes(url, headers):
     for attempt in range(1, _SEC_FETCH_ATTEMPTS):
         _rate_limit()
         try:
-            response = requests.get(url, headers=headers, timeout=60)
+            response = requests.get(
+                url, headers=headers, timeout=SEC_REQUEST_TIMEOUT_SECONDS
+            )
             if response.status_code not in _RETRYABLE_HTTP_STATUSES:
                 response.raise_for_status()
                 return response.content
@@ -841,7 +845,7 @@ def _fetch_sec_bytes(url, headers):
         # SEC answers bursts with 503/429 for a few seconds.
         time.sleep(_SEC_RETRY_BACKOFF_SECONDS * attempt)
     _rate_limit()
-    response = requests.get(url, headers=headers, timeout=60)
+    response = requests.get(url, headers=headers, timeout=SEC_REQUEST_TIMEOUT_SECONDS)
     response.raise_for_status()
     return response.content
 
@@ -932,7 +936,9 @@ def _fetch_and_cache_cik_map(headers_tuple, force_refresh=False):
     headers = dict(headers_tuple)  # Convert back from tuple for requests
     url = f"{SEC_BASE_URL}/files/company_tickers.json"
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(
+            url, headers=headers, timeout=SEC_REQUEST_TIMEOUT_SECONDS
+        )
         response.raise_for_status()  # Raise an HTTPError for bad responses (4xx or 5xx)
         data = response.json()
 
@@ -1001,13 +1007,10 @@ def _get_company_facts_request(symbol_or_cik, headers, get_cik_func):
             print(f"Error: Could not find CIK for symbol: {symbol_or_cik}")
             return None
 
-    _rate_limit()
     url = f"{DATA_SEC_BASE_URL}/api/xbrl/companyfacts/CIK{cik}.json"
     try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-        return data
+        response_bytes = _fetch_sec_bytes(url, headers)
+        return json.loads(response_bytes)
     except requests.exceptions.RequestException as e:
         print(f"Error fetching company facts for CIK {cik}: {e}")
         return None
@@ -1041,13 +1044,11 @@ def _get_company_concept_request(symbol_or_cik, taxonomy, tag, headers, get_cik_
             print(f"Error: Could not find CIK for symbol: {symbol_or_cik}")
             return None
 
-    _rate_limit()
     url = f"{DATA_SEC_BASE_URL}/api/xbrl/companyconcept/CIK{cik}/{taxonomy}/{tag}.json"
     try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
+        response_bytes = _fetch_sec_bytes(url, headers)
+        return json.loads(response_bytes)
+    except (requests.exceptions.RequestException, ValueError) as e:
         print(f"Error fetching concept '{tag}' for CIK {cik}: {e}")
         return None
 
@@ -1081,13 +1082,11 @@ def _get_frames_data_request(
     if instantaneous:
         period += "I"  # Suffix 'I' for instantaneous periods
 
-    _rate_limit()
     url = f"{DATA_SEC_BASE_URL}/api/xbrl/frames/{taxonomy}/{tag}/{unit}/{period}.json"
     try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
+        response_bytes = _fetch_sec_bytes(url, headers)
+        return json.loads(response_bytes)
+    except (requests.exceptions.RequestException, ValueError) as e:
         print(f"Error fetching frames data for {tag} in {period}: {e}")
         return None
 
@@ -2176,6 +2175,15 @@ def _get_financial_statement_data(
             )
         ]
 
+    # Step 4.2: Drop 10-Q reports dated on a 10-K's period end. A 10-Q never
+    # covers a fiscal year end, so these are comparatives and footnotes from
+    # a later 10-Q: the prior year-end balance-sheet column (labeled with the
+    # 10-Q's own fp/fy), or equity-statement/footnote facts like ACHC's and
+    # BANC's net income dated Dec 31. They'd take `limit` slots, and in ALL
+    # mode the later-filed 10-Q would win Step 6's dedupe over the 10-K.
+    annual_end_dates = {r["endDate"] for r in ten_k_reports}
+    ten_q_reports = [r for r in ten_q_reports if r["endDate"] not in annual_end_dates]
+
     # Step 5: Select reports based on report_type and apply limit
     selected_reports = []
     report_type_upper = report_type.upper()
@@ -3152,17 +3160,22 @@ def _get_financial_statement_data(
                     "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
                 )
                 reported_assets = get_val(
-                    "Assets", alternate_tags=["TotalAssets", "LiabilitiesAndStockholdersEquity"]
+                    "Assets",
+                    alternate_tags=["TotalAssets", "LiabilitiesAndStockholdersEquity"],
                 )
                 if consolidated_equity != 0 and reported_assets != 0:
                     # Mezzanine equity is outside both liabilities and equity.
                     totalLiabilities = (
                         reported_assets
                         - consolidated_equity
-                        - get_val("RedeemableNoncontrollingInterestEquityCarryingAmount")
+                        - get_val(
+                            "RedeemableNoncontrollingInterestEquityCarryingAmount"
+                        )
                     )
                 else:
-                    totalLiabilities = totalCurrentLiabilities + totalNonCurrentLiabilities
+                    totalLiabilities = (
+                        totalCurrentLiabilities + totalNonCurrentLiabilities
+                    )
 
             # EQUITY
             treasuryStock = get_val(
@@ -3928,7 +3941,9 @@ class SECHelper:
         submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
         headers = self.headers
         try:
-            resp = requests.get(submissions_url, headers=headers)
+            resp = requests.get(
+                submissions_url, headers=headers, timeout=SEC_REQUEST_TIMEOUT_SECONDS
+            )
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
