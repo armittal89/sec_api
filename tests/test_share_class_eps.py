@@ -1,6 +1,7 @@
 """EPS for filers that tag it per share class or only for continuing operations."""
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -109,9 +110,7 @@ def fake_sec(monkeypatch):
     return fake
 
 
-def _income_statement(
-    symbol, eps_facts, report_type="10-K", end="2025-12-31", start="2025-01-01"
-):
+def _company_facts(eps_facts, report_type="10-K", end="2025-12-31", start="2025-01-01"):
     def fact(val):
         return {
             "val": val,
@@ -130,7 +129,16 @@ def _income_statement(
     }
     for tag, val in eps_facts.items():
         tags[tag] = {"USD/shares": [fact(val)]}
-    company_facts = {"facts": {"us-gaap": {t: {"units": u} for t, u in tags.items()}}}
+    return {
+        "cik": CIK,
+        "facts": {"us-gaap": {t: {"units": u} for t, u in tags.items()}},
+    }
+
+
+def _income_statement(
+    symbol, eps_facts, report_type="10-K", end="2025-12-31", start="2025-01-01"
+):
+    company_facts = _company_facts(eps_facts, report_type, end, start)
     return _get_financial_statement_data(
         symbol,
         "income_statement",
@@ -198,6 +206,43 @@ def test_class_eps_read_from_filing_when_companyfacts_has_none(fake_sec):
     # No diluted EPS tagged at all: no dilutive securities, diluted = basic.
     assert row["epsDiluted"] == 31.04
     assert fake_sec.urls == [INDEX_URL, INSTANCE_URL]
+
+
+def test_online_archive_captures_filing_even_after_live_eps_lookup(fake_sec):
+    raw = _company_facts({})
+    live = sfd.SECHelper()
+    for _ in range(2):
+        [row] = live.parse_company_facts(raw, "BRK-B", "income_statement", "10-K")
+        assert row["eps"] == 31.04
+    assert fake_sec.urls == [INDEX_URL, INSTANCE_URL]
+
+    documents = {}
+    archive = Mock(get=documents.get, put=documents.__setitem__)
+    capture = sfd.SECHelper(source_cache=archive)
+    [row] = capture.parse_company_facts(raw, "BRK-B", "income_statement", "10-K")
+    assert row["eps"] == 31.04
+    assert set(documents) == {INDEX_URL, INSTANCE_URL}
+    assert documents[INSTANCE_URL] == BRK_INSTANCE
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_offline_eps_requires_archived_xml(fake_sec, warm):
+    raw = _company_facts({})
+    if warm:
+        [row] = _income_statement("BRK-B", {})
+        assert row["eps"] == 31.04
+    documents = {INDEX_URL: fake_sec.fetch(INDEX_URL, {}), INSTANCE_URL: BRK_INSTANCE}
+    fake_sec.urls.clear()
+    replay = sfd.SECHelper(source_cache=documents, offline=True)
+    [row] = replay.parse_company_facts(raw, "BRK-B", "income_statement", "10-K")
+    assert row["eps"] == 31.04
+    del documents[INSTANCE_URL]
+    with pytest.raises(
+        sfd.SECSourceCacheMiss, match="Missing archived SEC filing document"
+    ) as exc:
+        replay.parse_company_facts(raw, "BRK-B", "income_statement", "10-K")
+    assert INSTANCE_URL in str(exc.value)
+    assert fake_sec.urls == []
 
 
 def test_class_eps_ten_q_uses_discrete_quarter(fake_sec):

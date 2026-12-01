@@ -1,17 +1,19 @@
 import requests
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 import copy
 import json
+import hashlib
 import re
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from .patterns import SEC_REQUEST_TIMEOUT_SECONDS
 from .share_class_eps import fetch_class_eps_facts, preferred_class_member
+from .stock_splits import StockSplitDetector
 
 # Base URLs for SEC EDGAR APIs
 SEC_BASE_URL = "https://www.sec.gov"
@@ -338,8 +340,10 @@ def _tag_group_peers(tag):
     return {tag}.union(*_tag_groups(tag))
 
 
-def _merge_missing_groups(data, later_reports, skip_tags):
-    """`data` plus later reports' TAG_MAPPINGS groups it has no value for, earliest first.
+def _merge_missing_groups(
+    data, later_reports, skip_tags
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Return the merged data and the latest filing date that supplied a missing group.
 
     Only grouped tags are borrowed, and never into a group the original
     already reports, so a later filing can't shift a value derived from the
@@ -348,6 +352,7 @@ def _merge_missing_groups(data, later_reports, skip_tags):
     borrowed.
     """
     merged = dict(data)
+    source = None
     for later in later_reports:
         for tag, value in later.get("data", {}).items():
             if not value or tag in skip_tags:
@@ -362,7 +367,8 @@ def _merge_missing_groups(data, later_reports, skip_tags):
             if any(merged.get(t) for t in peers):
                 continue
             merged[tag] = value
-    return merged
+            source = later["filedAt"]  # Reports are ordered earliest first.
+    return merged, source
 
 
 def _fill_short_span_groups(report, later_reports, short_span_tags):
@@ -379,13 +385,15 @@ def _fill_short_span_groups(report, later_reports, short_span_tags):
             values = {t: later["data"][t] for t in tags if later["data"].get(t)}
             if values:
                 filled.update(values)
-                source = source or later["filedAt"]
+                source = max(source or "", later["filedAt"])
                 break
     if not filled:
         return report
     merged = dict(report)
     merged["data"] = {**data, **filled}
-    merged.setdefault("dataSupplementedFrom", source)
+    merged["dataSupplementedFrom"] = max(
+        merged.get("dataSupplementedFrom") or "", source
+    )
     return merged
 
 
@@ -483,6 +491,7 @@ _COMPARATIVE_EXCLUDED_FIELDS = frozenset(
         "cik",
         "filingDate",
         "acceptedDate",
+        "dataSupplementedFrom",
         "fiscalYear",
         "period",
         "fiscalDateEnding",
@@ -931,14 +940,18 @@ def _fetch_sec_bytes(url, headers):
     return response.content
 
 
-def _share_class_eps(cik, report, symbol, headers):
+def _share_class_eps(cik, report, symbol, headers, fetch_bytes=None):
     """(basic, diluted) EPS of the symbol's share class from the report's own filing, None if absent."""
     accession = report.get("accessionNumber")
     if not accession:
         return None, None
     try:
         class_facts = fetch_class_eps_facts(
-            cik, accession, lambda url: _fetch_sec_bytes(url, headers), _EPS_TAGS
+            cik,
+            accession,
+            fetch_bytes or (lambda url: _fetch_sec_bytes(url, headers)),
+            _EPS_TAGS,
+            use_cache=fetch_bytes is None,
         )
     except (requests.exceptions.RequestException, ValueError, ET.ParseError) as e:
         logger.warning(
@@ -1180,6 +1193,7 @@ def _get_financial_statement_data(
     headers,
     get_cik_func,
     get_company_facts_func,
+    fetch_bytes=None,
 ):
     """
     Fetches and formats basic financial statement data for a given symbol.
@@ -1995,9 +2009,7 @@ def _get_financial_statement_data(
                     # fact that shares the same (form, endDate, filedAt).
                     data_dict[tag] = max(values, key=lambda sv: sv[0])[1]
 
-    # Step 2: Determine the canonical (latest filed) report for each (form_group, end_date)
-    # If the latest report has insufficient data, fall back to the second most
-    # recent
+    # Step 2: Supplement the earliest filing for each period when needed.
     canonical_reports = {}
 
     # Group reports by (form_group, end_date) and sort by filedAt (earliest first)
@@ -2055,10 +2067,12 @@ def _get_financial_statement_data(
                 None,
             )
             merged_data = data
+            source = None
             if donor is not None:
                 # The earliest report's own (possibly sparse) values win
                 # over the donor's for any tag both report.
                 merged_data = {**donor.get("data", {}), **data}
+                source = donor["filedAt"]
             elif any(data.get(t) for t in period_tags):
                 # No later report has sufficient data either: a duration
                 # report that is already a real period takes the groups it
@@ -2066,16 +2080,15 @@ def _get_financial_statement_data(
                 # in later 10-Ks, each with one key item). Footnote-only
                 # reports aren't topped up into periods (WAT 2017 cash flow),
                 # nor balance sheets.
-                merged_data = _merge_missing_groups(
+                merged_data, source = _merge_missing_groups(
                     data, later_reports, eps_tags | share_count_tags
                 )
-                donor = later_reports[0]
             if merged_data != data:
                 merged_report = dict(reports[0])
                 merged_report["data"] = merged_data
                 # Provenance: part of this report's data was borrowed
                 # from a later filing's comparative disclosure.
-                merged_report["dataSupplementedFrom"] = donor["filedAt"]
+                merged_report["dataSupplementedFrom"] = source
                 selected_report = merged_report
 
         if key[0] == "10-K":
@@ -2820,9 +2833,14 @@ def _get_financial_statement_data(
             and (eps == 0 or epsDiluted == 0)
             and netIncome != 0
         ):
-            class_eps, class_eps_diluted = _share_class_eps(
-                cik, period_details, symbol_or_cik, headers
-            )
+            if fetch_bytes is None:
+                class_eps, class_eps_diluted = _share_class_eps(
+                    cik, period_details, symbol_or_cik, headers
+                )
+            else:
+                class_eps, class_eps_diluted = _share_class_eps(
+                    cik, period_details, symbol_or_cik, headers, fetch_bytes=fetch_bytes
+                )
             eps = eps or class_eps or 0
             epsDiluted = epsDiluted or class_eps_diluted or 0
 
@@ -2847,6 +2865,7 @@ def _get_financial_statement_data(
             "cik": cik,
             "filingDate": period_details["filedAt"][:10],
             "acceptedDate": period_details["filedAt"],
+            "dataSupplementedFrom": period_details.get("dataSupplementedFrom"),
             "fiscalYear": str(period_details["fiscalYear"]),
             "period": period_val,
             "fiscalDateEnding": period_details["endDate"],
@@ -3404,8 +3423,11 @@ def _get_financial_statement_data(
             )
             if totalDebt == 0:
                 totalDebt = (
-                    shortTermDebt + longTermDebt_val + capitalLeaseObligations
-                    - currentLeaseOverlap - noncurrentLeaseOverlap
+                    shortTermDebt
+                    + longTermDebt_val
+                    + capitalLeaseObligations
+                    - currentLeaseOverlap
+                    - noncurrentLeaseOverlap
                 )
 
             netDebt = totalDebt - cashAndCashEquivalents
@@ -3817,10 +3839,18 @@ def _get_financial_statement_data(
 # Main class to be exposed as the public interface of the package
 
 
+class SECSourceCacheMiss(RuntimeError):
+    """Offline processing needs a source that has not been archived."""
+
+
 class SECHelper:
-    def __init__(self, user_agent_string=None):
+    def __init__(self, user_agent_string=None, source_cache=None, offline=False):
         """
         Initializes the SECHelper.
+
+        source_cache optionally implements get(key, max_age_seconds=None) -> bytes
+        and put(key, bytes). Cached companyfacts refresh after 24 hours; immutable
+        filing documents are reused. offline=True forbids source-cache misses.
 
         Args:
             user_agent_string (str, optional): A custom user-agent string for API requests.
@@ -3838,6 +3868,10 @@ class SECHelper:
         self.headers = {"User-Agent": self.user_agent}
         print(f"SECHelper initialized. Using User-Agent: {self.user_agent}")
         self._latest_split_cache = {}
+        self.source_cache = source_cache
+        self.offline = offline
+        self._source_memory = OrderedDict()
+        self.last_source_hash = None
 
     def _get_cik_map(self, force_refresh=False):
         # Make headers hashable for the cache key
@@ -3854,9 +3888,22 @@ class SECHelper:
         Returns:
             str: The 10-digit CIK as a string, or None if not found.
         """
+        if self.source_cache is not None:
+            alias = self.source_cache.get(
+                "ticker:" + str(symbol).upper().replace(".", "-"),
+                max_age_seconds=None if self.offline else CIK_MAP_TTL_SECONDS,
+            )
+            if alias is not None:
+                return alias.decode()
+        if self.offline:
+            raise SECSourceCacheMiss(f"No archived CIK for {symbol}")
         cik_map = self._get_cik_map()
         cik = _get_cik_from_map(symbol, cik_map)
         if cik is not None:
+            if self.source_cache is not None:
+                self.source_cache.put(
+                    "ticker:" + str(symbol).upper().replace(".", "-"), cik.encode()
+                )
             return cik
 
         # A miss could mean the symbol genuinely doesn't exist on SEC.gov, or
@@ -3864,32 +3911,141 @@ class SECHelper:
         # it (e.g. a truncated response on first load). Force one fresh
         # refetch before concluding the symbol really isn't there.
         cik_map = self._get_cik_map(force_refresh=True)
-        return _get_cik_from_map(symbol, cik_map)
+        cik = _get_cik_from_map(symbol, cik_map)
+        if cik is not None and self.source_cache is not None:
+            self.source_cache.put(
+                "ticker:" + str(symbol).upper().replace(".", "-"), cik.encode()
+            )
+        return cik
 
-    def get_company_all_facts(self, symbol_or_cik):
-        """
-        Fetches all company facts (XBRL disclosures) for a given company.
-        This provides a comprehensive dataset for a company, including various
-        financial concepts and their reported values over different periods.
+    def _cached_company_facts(self, symbol):
+        """Read raw companyfacts without allowing a network request."""
+        if self.source_cache is None:
+            return None
+        cik = str(symbol)
+        if not cik.isdigit():
+            alias = self.source_cache.get(
+                "ticker:" + cik.upper().replace(".", "-"),
+                max_age_seconds=None if self.offline else CIK_MAP_TTL_SECONDS,
+            )
+            if alias is None:
+                return None
+            cik = alias.decode()
+        key = "companyfacts:" + cik.zfill(10)
+        content = self.source_cache.get(
+            key, max_age_seconds=None if self.offline else CIK_MAP_TTL_SECONDS
+        )
+        if content is None:
+            return None
+        entry = self._source_memory.get(key)
+        if entry and entry[1] == hashlib.sha256(content).hexdigest():
+            self._source_memory.move_to_end(key)
+            self.last_source_hash = entry[1]
+            return entry[0]
+        raw = json.loads(content)
+        self._remember_source(key, raw)
+        return raw
 
-        Args:
-            symbol_or_cik (str): The stock ticker symbol (e.g., "AAPL") or
-                                 the 10-digit CIK (e.g., "0000320193").
+    def _remember_source(self, key, raw):
+        digest = hashlib.sha256(
+            json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        self.last_source_hash = digest
+        self._source_memory[key] = (raw, digest)
+        self._source_memory.move_to_end(key)
+        while len(self._source_memory) > 8:
+            self._source_memory.popitem(last=False)
 
-        Returns:
-            dict: A dictionary containing all company facts in JSON format,
-                  or None if the data cannot be retrieved.
-        """
-        result = _get_company_facts_request(
+    def get_company_all_facts(self, symbol_or_cik, force_refresh=False):
+        """Read archived facts, refreshing after 24 hours or on explicit request."""
+        if not force_refresh or self.offline:
+            cached = self._cached_company_facts(symbol_or_cik)
+            if cached is not None:
+                return cached
+        if self.offline:
+            raise SECSourceCacheMiss(f"No archived companyfacts for {symbol_or_cik}")
+        raw = _get_company_facts_request(
             symbol_or_cik, self.headers, self.get_cik_for_symbol
         )
+        if not raw or not raw.get("facts"):
+            if self.source_cache is None:
+                return {"facts": {}}
+            raise ValueError(f"No valid SEC companyfacts for {symbol_or_cik}")
+        if self.source_cache is not None:
+            cik = str(raw["cik"]).zfill(10)
+            if not str(symbol_or_cik).isdigit():
+                self.source_cache.put(
+                    "ticker:" + str(symbol_or_cik).upper().replace(".", "-"),
+                    cik.encode(),
+                )
+            key = "companyfacts:" + cik
+            self.source_cache.put(
+                key, json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+            )
+            self._remember_source(key, raw)
+        return raw
 
-        # Handle companies without XBRL data
-        if result is None:
-            print(f"Warning: No XBRL data available for {symbol_or_cik}")
-            return {"facts": {}}  # Return empty facts structure
+    @property
+    def _filing_fetcher(self) -> Optional[Callable[[str], bytes]]:
+        """Require archive access for capture and replay, even on a live EPS cache hit."""
+        if self.source_cache is not None or self.offline:
+            return self._fetch_source_bytes
+        return None
 
-        return result
+    def _fetch_source_bytes(self, url):
+        """Reuse immutable filing documents; offline misses fail explicitly."""
+        try:
+            content = (
+                self.source_cache.get(url) if self.source_cache is not None else None
+            )
+            if content is not None:
+                if url.endswith(".json"):
+                    json.loads(content)
+                elif url.endswith(".xml"):
+                    ET.fromstring(content)
+                return content
+        except (ValueError, ET.ParseError) as error:
+            raise SECSourceCacheMiss(
+                f"Invalid archived SEC filing document: {url}"
+            ) from error
+        if self.offline:
+            raise SECSourceCacheMiss(f"Missing archived SEC filing document: {url}")
+        content = _fetch_sec_bytes(url, self.headers)
+        # Only persist successfully parsed documents, never consent/error HTML.
+        if url.endswith(".json"):
+            json.loads(content)
+        elif url.endswith(".xml"):
+            ET.fromstring(content)
+        if self.source_cache is not None:
+            self.source_cache.put(url, content)
+        return content
+
+    def parse_company_facts(
+        self,
+        raw,
+        symbol,
+        statement_type,
+        report_type="ALL",
+        limit=1000,
+        split_data=None,
+    ):
+        """Reprocess supplied facts and explicit splits without discovering splits online."""
+        cik = str(raw["cik"]).zfill(10)
+        rows = _get_financial_statement_data(
+            symbol,
+            statement_type,
+            limit,
+            report_type,
+            self.headers,
+            lambda _: cik,
+            lambda _: raw,
+            fetch_bytes=self._filing_fetcher,
+        )
+        if split_data:
+            return StockSplitDetector(self.headers).adjust_financials_for_splits(
+                rows, split_data
+            )
+        return rows
 
     def get_company_specific_concept(self, symbol_or_cik, taxonomy, tag):
         """
@@ -3987,6 +4143,7 @@ class SECHelper:
             self.headers,
             self.get_cik_for_symbol,
             self.get_company_all_facts,  # Pass the instance method
+            fetch_bytes=self._filing_fetcher,
         )
         logger.info(
             f"[DEBUG] _get_financial_statement_data returned {len(data) if data else 0} items"
@@ -4018,6 +4175,7 @@ class SECHelper:
             self.headers,
             self.get_cik_for_symbol,
             self.get_company_all_facts,
+            fetch_bytes=self._filing_fetcher,
         )
         logger.info(
             f"[DEBUG] _get_financial_statement_data returned {len(data) if data else 0} items"
@@ -4051,6 +4209,7 @@ class SECHelper:
             self.headers,
             self.get_cik_for_symbol,
             self.get_company_all_facts,
+            fetch_bytes=self._filing_fetcher,
         )
         logger.info(
             f"[DEBUG] _get_financial_statement_data returned {len(data) if data else 0} items"
