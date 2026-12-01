@@ -40,6 +40,11 @@ logger.setLevel(logging.INFO)
 # Tag mappings with primary (US GAAP) and alternate (IFRS) tags
 # Format: {output_field: [primary_tag, *alternate_tags]}
 TAG_MAPPINGS = {
+    "longTermMarketableInvestments": [
+        "MarketableSecuritiesNoncurrent",
+        "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+        "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
+    ],
     # Revenue tags - priority-ordered, but read via _get_revenue_value,
     # which overrides the order when candidates disagree. Contract revenue
     # comes first because BLK FY2023 `Revenues` is one line item ($11.01B)
@@ -1410,6 +1415,7 @@ def _get_financial_statement_data(
             "ContractWithCustomerLiabilityNoncurrent",
             "Debt",
             "DebtCurrent",
+            "DebtAndCapitalLeaseObligations",
             "DeferredRevenueCurrent",
             "DeferredRevenueNoncurrent",
             "DeferredTaxAssetsNet",
@@ -1444,6 +1450,7 @@ def _get_financial_statement_data(
             "LiabilitiesNoncurrent",
             "LongTermDebt",  # Alternative tag used by LEN
             "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtAndCapitalLeaseObligationsCurrent",
             "LongTermDebtCurrent",
             "LongTermDebtCurrentMaturities",
             "LongTermDebtCurrentMaturitiesAndOtherShortTermDebt",
@@ -1454,6 +1461,7 @@ def _get_financial_statement_data(
             "AvailableForSaleSecuritiesCurrent",
             "AvailableForSaleSecuritiesDebtSecuritiesCurrent",  # ASU 2016-01 tag (ANET)
             "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+            "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
             "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
             "MinorityInterest",
             "NoncontrollingInterest",
@@ -3044,10 +3052,14 @@ def _get_financial_statement_data(
                 alternate_tags=[
                     "LongTermInvestments",
                     "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+                    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
                     "AvailableForSaleSecuritiesRestrictedNoncurrent",
                     "NoncurrentFinancialAssets",  # IFRS
                     "InvestmentsInSubsidiariesJointVenturesAndAssociates",  # IFRS
                 ],
+            )
+            longTermMarketableInvestments = _get_value_from_tags(
+                data, TAG_MAPPINGS["longTermMarketableInvestments"], default=0
             )
             taxAssets = get_val(
                 "DeferredTaxAssetsNet",
@@ -3154,6 +3166,12 @@ def _get_financial_statement_data(
                     "LeaseLiabilities",  # IFRS
                 ],
             )
+            currentLeaseOverlap = (
+                capitalLeaseObligationsCurrent
+                if get_val("LongTermDebtAndCapitalLeaseObligationsCurrent")
+                and not get_val("OperatingLeaseLiabilityCurrent")
+                else 0
+            )
             taxPayables = get_val(
                 "IncomeTaxesPayable",
                 alternate_tags=[
@@ -3185,19 +3203,20 @@ def _get_financial_statement_data(
                     + accruedExpenses
                     + shortTermDebt
                     + capitalLeaseObligationsCurrent
+                    - currentLeaseOverlap
                     + taxPayables
                     + deferredRevenue
                     + otherCurrentLiabilities
                 )
 
             # Non-Current Liabilities
+            # The combined noncurrent total includes finance leases that a
+            # debt-only tag omits (MU FY2026: 4.688B vs 2.792B).
             longTermDebt_val = get_val(
-                "LongTermDebtNoncurrent",
+                "LongTermDebtAndCapitalLeaseObligations",
                 alternate_tags=[
+                    "LongTermDebtNoncurrent",
                     "LongTermDebt",
-                    # Noncurrent debt + lease total; ADBE's only noncurrent
-                    # debt tag FY2012-2021 (FY2018 4.12B).
-                    "LongTermDebtAndCapitalLeaseObligations",
                     "NoncurrentBorrowings",  # IFRS
                     "LongtermBorrowings",  # IFRS
                     "BorrowingsAndDebtInstruments",  # IFRS
@@ -3206,7 +3225,8 @@ def _get_financial_statement_data(
             # LongTermDebt includes current maturities, which shortTermDebt
             # already carries.
             if (
-                get_val("LongTermDebtNoncurrent") == 0
+                get_val("LongTermDebtAndCapitalLeaseObligations") == 0
+                and get_val("LongTermDebtNoncurrent") == 0
                 and longTermDebt_val == get_val("LongTermDebt")
                 and 0 < longTermDebtCurrent < longTermDebt_val
             ):
@@ -3217,6 +3237,12 @@ def _get_financial_statement_data(
                     "CapitalLeaseObligationsNoncurrent",
                     "NoncurrentLeaseLiabilities",  # IFRS
                 ],
+            )
+            noncurrentLeaseOverlap = (
+                capitalLeaseObligationsNonCurrent
+                if get_val("LongTermDebtAndCapitalLeaseObligations")
+                and not get_val("OperatingLeaseLiabilityNoncurrent")
+                else 0
             )
             deferredRevenueNonCurrent = get_val(
                 "DeferredRevenueNoncurrent",
@@ -3244,6 +3270,7 @@ def _get_financial_statement_data(
                 totalNonCurrentLiabilities = (
                     longTermDebt_val
                     + capitalLeaseObligationsNonCurrent
+                    - noncurrentLeaseOverlap
                     + deferredRevenueNonCurrent
                     + deferredTaxLiabilitiesNonCurrent
                     + otherNonCurrentLiabilities
@@ -3372,9 +3399,14 @@ def _get_financial_statement_data(
             totalLiabilitiesAndTotalEquity = totalLiabilities + totalStockholdersEquity
             totalInvestments = shortTermInvestments + longTermInvestments
 
-            totalDebt = get_val("TotalDebt", alternate_tags=["Debt"])
+            totalDebt = get_val(
+                "TotalDebt", alternate_tags=["Debt", "DebtAndCapitalLeaseObligations"]
+            )
             if totalDebt == 0:
-                totalDebt = shortTermDebt + longTermDebt_val + capitalLeaseObligations
+                totalDebt = (
+                    shortTermDebt + longTermDebt_val + capitalLeaseObligations
+                    - currentLeaseOverlap - noncurrentLeaseOverlap
+                )
 
             netDebt = totalDebt - cashAndCashEquivalents
 
@@ -3396,6 +3428,7 @@ def _get_financial_statement_data(
                 "intangibleAssets": intangibleAssets,
                 "goodwillAndIntangibleAssets": goodwillAndIntangibleAssets,
                 "longTermInvestments": longTermInvestments,
+                "longTermMarketableInvestments": longTermMarketableInvestments,
                 "taxAssets": taxAssets,
                 "otherNonCurrentAssets": otherNonCurrentAssets,
                 "totalNonCurrentAssets": totalNonCurrentAssets,
