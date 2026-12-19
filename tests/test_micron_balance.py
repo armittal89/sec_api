@@ -19,17 +19,32 @@ def _balance(values):
     facts = {
         "facts": {
             "us-gaap": {
-                tag: {"units": {"USD": [{
-                    "val": value, "end": "2026-09-03", "form": "10-K",
-                    "filed": "2026-10-09", "fy": 2026, "fp": "FY",
-                }]}}
+                tag: {
+                    "units": {
+                        "USD": [
+                            {
+                                "val": value,
+                                "end": "2026-09-03",
+                                "form": "10-K",
+                                "filed": "2026-10-09",
+                                "fy": 2026,
+                                "fp": "FY",
+                            }
+                        ]
+                    }
+                }
                 for tag, value in values.items()
             }
         }
     }
     [row] = _get_financial_statement_data(
-        "0000723125", "balance_sheet", 5, "10-K", {},
-        lambda _: "0000723125", lambda _: facts,
+        "0000723125",
+        "balance_sheet",
+        5,
+        "10-K",
+        {},
+        lambda _: "0000723125",
+        lambda _: facts,
     )
     return row
 

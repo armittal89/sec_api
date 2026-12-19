@@ -118,18 +118,19 @@ def parse_class_eps_facts(instance_bytes, concepts):
     return facts
 
 
-def fetch_class_eps_facts(cik, accession, fetch, concepts):
-    """Share-class facts of `concepts` in one filing; `fetch(url)` returns the response bytes."""
+def fetch_class_eps_facts(cik, accession, fetch, concepts, *, use_cache: bool = True):
+    """Read share-class facts, bypassing the process cache for archive capture and replay."""
     concepts = frozenset(concepts)
     key = (str(cik), accession, concepts)
-    if key in _cache:
+    if use_cache and key in _cache:
         _cache.move_to_end(key)
         return _cache[key]
     url = _instance_url(cik, accession, fetch)
     facts = parse_class_eps_facts(fetch(url), concepts) if url else []
-    _cache[key] = facts
-    if len(_cache) > _CACHE_SIZE:
-        _cache.popitem(last=False)
+    if use_cache:
+        _cache[key] = facts
+        if len(_cache) > _CACHE_SIZE:
+            _cache.popitem(last=False)
     return facts
 
 
